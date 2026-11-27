@@ -14,7 +14,7 @@ import json
 import random
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import quote
 from typing import Any
@@ -244,7 +244,7 @@ class BiliPlugin(Star):
             view=int((data.get("stat") or {}).get("view") or 0),
             like=int((data.get("stat") or {}).get("like") or 0),
             page=page,
-            cid=int(data.get("cid") or 0),
+            cid=int(pages[index].get("cid") or (data.get("cid") if page == 1 else 0) or 0),
             url=f"https://www.bilibili.com/video/{bvid}" + (f"?p={page}" if page > 1 else ""),
         )
 
@@ -310,22 +310,41 @@ class BiliPlugin(Star):
             return None
         return start, end, total
 
-    async def total_size(self, url: str) -> tuple[int, int]:
+    async def _probe_range(self, url: str, end: int) -> tuple[int, int, str]:
         if self.http is None:
-            return 0, -1
+            return 0, -1, "HTTP 未初始化"
         status = -1
+        reason = ""
         try:
             async with self.http.get(
-                url, headers={"Range": "bytes=0-0", "Accept-Encoding": "identity"},
-                auto_decompress=False,
+                url, headers={"Range": f"bytes=0-{end}", "Accept-Encoding": "identity"},
+                auto_decompress=False, timeout=aiohttp.ClientTimeout(total=12),
             ) as resp:
                 status = resp.status
-                span = self._content_range(resp) if status == 206 else None
-                if span and span[:2] == (0, 0):
-                    await resp.content.readexactly(1)
-                    return span[2], status
+                if status != 206:
+                    # 不记录 URL、响应正文或签名，只保留可用于定位的状态信息。
+                    return 0, status, ""
+                span = self._content_range(resp)
+                if span is None or span[0] != 0 or span[1] > end:
+                    return 0, status, "Content-Range 无效或超出探测范围"
+                await resp.content.readexactly(span[1] + 1)
+                return span[2], status, ""
         except (aiohttp.ClientError, asyncio.TimeoutError, asyncio.IncompleteReadError, ValueError) as exc:
-            logger.debug("[bili2] Range 探测异常：%s", type(exc).__name__)
+            reason = type(exc).__name__
+        return 0, status, reason
+
+    async def total_size(self, url: str, source: str) -> tuple[int, int]:
+        status = -1
+        for end in (0, 4095):
+            total, status, reason = await self._probe_range(url, end)
+            if total:
+                logger.info("[bili2] %s Range 探测成功：0-%d，视频共 %d 字节", source, end, total)
+                return total, status
+            logger.info("[bili2] %s Range 0-%d 探测失败：HTTP %s%s",
+                        source, end, status if status >= 0 else "无响应",
+                        f"（{reason}）" if reason else "")
+            if status == 200 or status in (401, 403, 404, 410):
+                break
         return 0, status
 
     async def fetch_range(
@@ -427,47 +446,64 @@ class BiliPlugin(Star):
         if self.http is None:
             return None
 
-        direct = await self.play_url(video)
-        if not direct:
-            direct = await self.xingzhige_url(video)
-        if not direct:
-            logger.warning("[bili2] 没有可用的播放地址，跳过视频")
-            return None
-        video.play_url = direct
-
-        if template:
-            base = template.format(url=quote(direct, safe=""), raw_url=direct)
-            if not base.startswith("http"):
-                logger.warning("[bili2] video_proxy 模板无效")
-                return None
-            logger.info("[bili2] 使用 Worker/中转下载")
-        else:
-            if not api:
-                logger.warning("[bili2] 未配置代理接口")
-                return None
-            base = await self.get_proxy_url(api, video)
-            if not base:
-                logger.warning("[bili2] 代理接口未返回地址")
-                return None
-            logger.info("[bili2] 使用第三方代理下载")
-
-        total, status = await self.total_size(base)
-        if not total and status != 200:
-            await asyncio.sleep(0.75)
-            total, status = await self.total_size(base)
-        if not total:
-            if status == 200:
-                logger.info("[bili2] 中转不支持 Range，尝试整包下载（上限 10 MiB）")
-                return await self.fetch_whole_video(base)
-            logger.warning("[bili2] 无法确认视频大小：Range 探测 HTTP 状态 %s", status)
+        if not template and not api:
+            logger.warning("[bili2] 未配置代理接口")
             return None
 
-        threads = max(1, min(128, int(self.config.get("threads") or 4)))
-        data = await self.download_ranges(base, total, threads, api, video, bool(template))
-        if data is not None and data[4:8] != b"ftyp":
-            logger.warning("[bili2] 视频文件头不是 MP4，跳过发送")
-            return None
-        return data
+        seen: set[str] = set()
+        # 只有上一个地址未通过探测时才查询下一个来源，不增加正常请求的延迟。
+        for source in ("当前播放地址", "官方 playurl", "星之阁"):
+            attempt = replace(video, play_url="")
+            if source == "当前播放地址":
+                direct = video.play_url
+            elif source == "官方 playurl":
+                if not attempt.cid and video.bvid:
+                    info = await self.fetch_official(video.bvid, video.page)
+                    if info is not None:
+                        attempt.cid = info.cid
+                direct = await self.play_url(attempt)
+            else:
+                direct = await self.xingzhige_url(attempt)
+            if not direct or direct in seen:
+                continue
+            seen.add(direct)
+            attempt.play_url = direct
+
+            if template:
+                try:
+                    base = template.format(url=quote(direct, safe=""), raw_url=direct)
+                except (KeyError, ValueError, IndexError):
+                    logger.warning("[bili2] video_proxy 模板无效")
+                    return None
+                if not base.startswith(("https://", "http://")):
+                    logger.warning("[bili2] video_proxy 模板无效")
+                    return None
+                logger.info("[bili2] 使用 Worker/中转下载，来源：%s", source)
+            else:
+                base = await self.get_proxy_url(api, attempt)
+                if not base:
+                    logger.info("[bili2] %s：代理接口未返回地址，尝试下一来源", source)
+                    continue
+                logger.info("[bili2] 使用第三方代理下载，来源：%s", source)
+
+            total, status = await self.total_size(base, source)
+            if not total:
+                if status == 200:
+                    logger.info("[bili2] %s：中转忽略 Range，尝试整包下载（上限 10 MiB）", source)
+                    data = await self.fetch_whole_video(base)
+                    if data is not None:
+                        return data
+                continue
+
+            threads = max(1, min(128, int(self.config.get("threads") or 4)))
+            data = await self.download_ranges(base, total, threads, api, attempt, bool(template))
+            if data is not None and data[4:8] != b"ftyp":
+                logger.warning("[bili2] 视频文件头不是 MP4，跳过发送")
+                return None
+            return data
+
+        logger.warning("[bili2] %s，未开始分片下载", "中转未能取得可下载视频" if seen else "没有可用的播放地址")
+        return None
 
     async def download_ranges(
         self, base: str, total: int, threads: int, api: str, video: Video, use_template: bool,

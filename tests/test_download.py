@@ -162,6 +162,49 @@ class DownloadTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.bot.fetch_range(url, start, start + 3, len(PAYLOAD)), (b"", status))
         self.assertEqual(await self.bot.fetch_whole_video(url), PAYLOAD)
 
+    async def test_range_probe_retries_567_with_wider_range(self):
+        requests = []
+
+        async def handler(request):
+            start, end = self.span(request)
+            requests.append((start, end))
+            if start == end == 0:
+                return web.Response(status=567)
+            return self.partial(start, end)
+
+        url = await self.serve(handler)
+        self.bot.config["video_proxy"] = url + "?url={url}"
+        actual = await self.bot.download_video(plugin.Video(play_url="https://example.invalid/video"))
+        self.assertEqual(actual, PAYLOAD)
+        self.assertEqual(requests[:2], [(0, 0), (0, 4095)])
+
+    async def test_567_tries_official_url_through_same_worker(self):
+        from unittest.mock import AsyncMock
+
+        blocked = "https://example.invalid/blocked.mp4"
+        working = "https://example.invalid/working.mp4"
+        self.bot.play_url = AsyncMock(return_value=working)
+        self.bot.xingzhige_url = AsyncMock()
+        requests = []
+
+        async def handler(request):
+            start, end = self.span(request)
+            source = request.query["url"]
+            requests.append((source, start, end))
+            if source == blocked:
+                return web.Response(status=567)
+            self.assertEqual(source, working)
+            return self.partial(start, end)
+
+        url = await self.serve(handler)
+        self.bot.config["video_proxy"] = url + "?url={url}"
+        video = plugin.Video(cid=1, play_url=blocked)
+        self.assertEqual(await self.bot.download_video(video), PAYLOAD)
+        self.assertEqual(requests[:3], [(blocked, 0, 0), (blocked, 0, 4095), (working, 0, 0)])
+        self.assertEqual(self.bot.play_url.await_args.args[0].play_url, working)
+        self.assertEqual(video.play_url, blocked)
+        self.bot.xingzhige_url.assert_not_awaited()
+
     async def test_does_not_return_incomplete_video(self):
         async def handler(request):
             start, end = self.span(request)
