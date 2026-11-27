@@ -2,8 +2,8 @@
 
 设计原则：
 * 配置项尽量少，没有历史兼容开关
-* 视频只走第三方下载代理（kukutool/maxhelper），不碰 B 站 CDN
-* 多线程 = 每个线程独立申请一个代理 token，避免单 token 被限流
+* 视频走配置的 Worker/中转或第三方下载代理，不直接请求 B 站 CDN
+* 并行分片，失败后保留已下载数据并降低并发补片
 """
 
 from __future__ import annotations
@@ -294,35 +294,93 @@ class BiliPlugin(Star):
             logger.info("[bili2] 申请代理 token 失败：%s", exc)
             return ""
 
-    async def total_size(self, url: str) -> tuple[int, str]:
+    @staticmethod
+    def _content_range(resp: aiohttp.ClientResponse) -> tuple[int, int, int] | None:
+        match = re.fullmatch(r"bytes ([0-9]+)-([0-9]+)/([0-9]+)",
+                             resp.headers.get("Content-Range", ""), re.IGNORECASE)
+        if not match or resp.headers.get("Content-Encoding", "identity").lower() != "identity":
+            return None
+        try:
+            start, end, total = map(int, match.groups())
+        except ValueError:
+            return None
+        if not 0 <= start <= end < total:
+            return None
+        if resp.content_length is not None and resp.content_length != end - start + 1:
+            return None
+        return start, end, total
+
+    async def total_size(self, url: str) -> tuple[int, int]:
         if self.http is None:
-            return 0, ""
+            return 0, -1
+        status = -1
         try:
             async with self.http.get(
-                url,
-                headers={"User-Agent": BILI_HEADERS["User-Agent"], "Range": "bytes=0-0"},
-                allow_redirects=True,
+                url, headers={"Range": "bytes=0-0", "Accept-Encoding": "identity"},
+                auto_decompress=False,
             ) as resp:
-                logger.info("[bili2] 探测代理 status=%s len=%s", resp.status, resp.headers.get("Content-Length"))
-                range_header = resp.headers.get("Content-Range", "")
-                total = int(range_header.rsplit("/", 1)[-1]) if "/" in range_header else 0
-                return total, range_header
-        except Exception as exc:
-            logger.warning("[bili2] 探测代理异常：%s", exc)
-            return 0, ""
+                status = resp.status
+                span = self._content_range(resp) if status == 206 else None
+                if span and span[:2] == (0, 0):
+                    await resp.content.readexactly(1)
+                    return span[2], status
+        except (aiohttp.ClientError, asyncio.TimeoutError, asyncio.IncompleteReadError, ValueError) as exc:
+            logger.debug("[bili2] Range 探测异常：%s", type(exc).__name__)
+        return 0, status
 
-    async def fetch_range(self, url: str, start: int, end: int) -> tuple[bytes, int]:
+    async def fetch_range(
+        self, url: str, start: int, end: int, total: int,
+    ) -> tuple[bytes, int]:
         if self.http is None:
             return b"", -1
-        headers = {"User-Agent": BILI_HEADERS["User-Agent"], "Range": f"bytes={start}-{end}"}
+        headers = {"Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"}
+        received = bytearray()
+        status = -1
         try:
-            async with self.http.get(url, headers=headers) as resp:
-                if resp.status not in (200, 206):
-                    return b"", resp.status
-                return await resp.read(), resp.status
-        except Exception as exc:
-            logger.info("[bili2] range 请求异常：%s", exc)
-            return b"", -1
+            async with self.http.get(url, headers=headers, auto_decompress=False) as resp:
+                status = resp.status
+                if status != 206:
+                    return b"", status
+                span = self._content_range(resp)
+                if not span or span[0] != start or span[1] > end or span[2] != total:
+                    logger.debug("[bili2] 忽略不匹配的 Content-Range：请求 %d-%d/%d", start, end, total)
+                    return b"", status
+                expected = span[1] - start + 1
+                async for block in resp.content.iter_chunked(64 * 1024):
+                    if len(received) + len(block) > expected:
+                        return b"", status
+                    received.extend(block)
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+            # 响应头、起点和总长已校验；继续使用断开前真正收到的字节。
+            logger.debug("[bili2] Range 读取中断：%s，已收 %d 字节", type(exc).__name__, len(received))
+        return bytes(received), status
+
+    async def fetch_whole_video(self, url: str) -> bytes | None:
+        """仅在中转忽略 Range 时，尝试一次有体积上限的整包下载。"""
+        if self.http is None:
+            return None
+        limit = 10 * 1024 * 1024
+        data = bytearray()
+        try:
+            async with self.http.get(
+                url, headers={"Accept-Encoding": "identity"}, auto_decompress=False,
+            ) as resp:
+                if (resp.status != 200 or resp.headers.get("Content-Range")
+                        or resp.headers.get("Content-Encoding", "identity").lower() != "identity"):
+                    return None
+                declared = resp.content_length
+                if declared is not None and declared > limit:
+                    return None
+                async for block in resp.content.iter_chunked(64 * 1024):
+                    if len(data) + len(block) > limit:
+                        return None
+                    data.extend(block)
+                if declared is not None and len(data) != declared:
+                    return None
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+            logger.debug("[bili2] 整包读取失败：%s", type(exc).__name__)
+            return None
+        return bytes(data) if data[4:8] == b"ftyp" else None
 
     async def xingzhige_url(self, video: Video) -> str:
         if self.http is None:
@@ -393,71 +451,112 @@ class BiliPlugin(Star):
                 return None
             logger.info("[bili2] 使用第三方代理下载")
 
-        total, _ = await self.total_size(base)
-        logger.info("[bili2] 总大小：%d", total)
-        if total <= 0:
-            data, _ = await self.fetch_range(base, 0, 10 * 1024 * 1024)
-            logger.info("[bili2] 无 Content-Range，整包下载：%d 字节", len(data))
-            return data if len(data) > 65536 else None
-
-        threads = max(1, min(128, int(self.config.get("threads") or 8)))
-        chunk = max(512 * 1024, min(2 * 1024 * 1024, total // max(1, threads)))
-        threads = max(1, min(threads, total // chunk + 1))
-        ranges = [(start, min(start + chunk - 1, total - 1)) for start in range(0, total, chunk)]
-        sem = asyncio.Semaphore(threads)
-        done = [0]
-        lock = asyncio.Lock()
-        started = time.monotonic()
-        logger.info("[bili2] 开始下载：%.1fMB，%d 线程，%d 个分片",
-                    total / 1024 / 1024, threads, len(ranges))
-
-        async def worker(start: int, end: int) -> bytes:
-            want = end - start + 1
-            got = b""
-            for attempt in range(6):
-                offset = start + len(got)
-                if offset > end:
-                    break
-                url = base
-                if not template and attempt > 0:
-                    url = await self.get_proxy_url(api, video)
-                if not url:
-                    continue
-                part, status = await self.fetch_range(url, offset, end)
-                if part:
-                    got += part
-                elif attempt >= 0:
-                    logger.info(
-                        "[bili2] 分片失败 status=%s start=%d attempt=%d",
-                        status, offset, attempt + 1,
-                    )
-                if len(got) < want and attempt > 0:
-                    await asyncio.sleep(min(1.5 * attempt, 8))
-                if len(got) >= want:
-                    async with lock:
-                        done[0] += want
-                        percent = done[0] / total * 100
-                        elapsed = max(0.001, time.monotonic() - started)
-                        logger.info("[bili2] 下载进度：%.0f%%（%.1f/%.1fMB，%.1fMB/s）",
-                                    percent, done[0] / 1024 / 1024,
-                                    total / 1024 / 1024, done[0] / elapsed / 1024 / 1024)
-                    return got[:want]
-                logger.info("[bili2] 分片续传：%d/%d", len(got), want)
-            return b""
-
-        async def guarded(start: int, end: int) -> bytes:
-            async with sem:
-                return await worker(start, end)
-
-        results = await asyncio.gather(*(guarded(s, e) for s, e in ranges))
-        if any(not part for part in results):
-            logger.warning("[bili2] 有分片下载失败")
+        total, status = await self.total_size(base)
+        if not total and status != 200:
+            await asyncio.sleep(0.75)
+            total, status = await self.total_size(base)
+        if not total:
+            if status == 200:
+                logger.info("[bili2] 中转不支持 Range，尝试整包下载（上限 10 MiB）")
+                return await self.fetch_whole_video(base)
+            logger.warning("[bili2] 无法确认视频大小：Range 探测 HTTP 状态 %s", status)
             return None
-        data = b"".join(results)
-        if len(data) != total:
-            logger.warning("[bili2] 总长度不符：%d != %d", len(data), total)
+
+        threads = max(1, min(128, int(self.config.get("threads") or 4)))
+        data = await self.download_ranges(base, total, threads, api, video, bool(template))
+        if data is not None and data[4:8] != b"ftyp":
+            logger.warning("[bili2] 视频文件头不是 MP4，跳过发送")
             return None
         return data
+
+    async def download_ranges(
+        self, base: str, total: int, threads: int, api: str, video: Video, use_template: bool,
+    ) -> bytes | None:
+        chunk = max(512 * 1024, min(2 * 1024 * 1024, total // threads))
+        ranges = [(start, min(start + chunk - 1, total - 1)) for start in range(0, total, chunk)]
+        buffers = [bytearray() for _ in ranges]
+        threads = min(threads, len(ranges))
+        done = last_percent = 0
+        mib = 1024 * 1024
+        started = time.monotonic()
+        logger.info("[bili2] 开始下载：%.1f MiB，%d 路并发，%d 个分片", total / mib, threads, len(ranges))
+
+        def missing() -> list[int]:
+            return [i for i, (start, end) in enumerate(ranges) if len(buffers[i]) < end - start + 1]
+
+        async def run_round(
+            url: str, pending: list[int], concurrency: int, span_size: int, extra_attempts: int,
+        ) -> dict[str, int]:
+            errors: dict[str, int] = {}
+            indices = iter(pending)
+
+            async def worker() -> None:
+                nonlocal done, last_percent
+                for i in indices:
+                    start, end = ranges[i]
+                    buf = buffers[i]
+                    remaining = end - start + 1 - len(buf)
+                    budget = (remaining + span_size - 1) // span_size + extra_attempts
+                    empty_reads = 0
+                    for attempt in range(budget):
+                        offset = start + len(buf)
+                        upper = min(offset + span_size - 1, end)
+                        part, status = await self.fetch_range(url, offset, upper, total)
+                        buf.extend(part)
+                        done += len(part)
+                        percent = done * 100 // total
+                        if done == total or percent - last_percent >= 5:
+                            last_percent = percent
+                            elapsed = max(0.001, time.monotonic() - started)
+                            logger.info("[bili2] 下载进度：%d%%（%.1f/%.1f MiB，%.1f MiB/s）",
+                                        percent, done / mib, total / mib, done / elapsed / mib)
+                        if len(part) != upper - offset + 1:
+                            key = "传输异常" if status < 0 else f"HTTP {status}"
+                            if status == 206:
+                                key = "206 短读或范围不符"
+                            errors[key] = errors.get(key, 0) + 1
+                            empty_reads = 0 if part else empty_reads + 1
+                            if empty_reads > extra_attempts:
+                                break
+                            if attempt + 1 < budget:
+                                await asyncio.sleep(min(2, 0.25 * (empty_reads + 1)) + random.uniform(0, 0.25))
+                        else:
+                            empty_reads = 0
+                        if start + len(buf) > end:
+                            break
+
+            await asyncio.gather(*(worker() for _ in range(min(concurrency, len(pending)))))
+            return errors
+
+        current_url = base
+        stages = (
+            (threads, chunk, 0),
+            (max(1, min(4, threads // 2)), 256 * 1024, 2),
+            (max(1, min(2, threads // 4)), 64 * 1024, 4),
+        )
+        for index, (concurrency, span_size, extra) in enumerate(stages):
+            pending = missing()
+            if not pending:
+                break
+            if index:
+                logger.info("[bili2] 补片第 %d 轮：保留 %d/%d 字节，剩 %d 片；%d 路并发，Range 最大 %d KiB",
+                            index, done, total, len(pending), min(concurrency, len(pending)), span_size // 1024)
+                await asyncio.sleep(0.5 * index + random.uniform(0, 0.3))
+                if not use_template:
+                    current_url = await self.get_proxy_url(api, video) or current_url
+            try:
+                repair = run_round(current_url, pending, concurrency, span_size, extra)
+                errors = await asyncio.wait_for(repair, 120) if index else await repair
+            except asyncio.TimeoutError:
+                errors = {"本轮补片超时": 1}
+            if errors:
+                stats = "、".join(f"{key} × {count}" for key, count in sorted(errors.items()))
+                logger.info("[bili2] 下载第 %d 轮：收到 %d/%d 字节，%s", index + 1, done, total, stats)
+
+        if done != total or missing():
+            logger.warning("[bili2] 补片后仍缺 %d 字节（%d 片），不发送残缺视频", total - done, len(missing()))
+            return None
+        return b"".join(buffers)
 
     # -- 组装与发送 ----------------------------------------------------------
     def card_text(self, video: Video) -> str:
